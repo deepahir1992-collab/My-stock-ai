@@ -19,11 +19,6 @@ jobs:
       - name: Install Flet
         run: pip install flet
 
-      - name: Prepare Flet App Directory
-        run: |
-          mkdir -p flet_app
-          cp app.py flet_app/main.py
-
       - name: Build Android APK
         run: flet build apk flet_app --org com.stockai.research --project StockAIResearch
 

@@ -118,7 +118,6 @@ def fetch_multi_source_news(
     seen_titles = set()
     headers = {"User-Agent": "Mozilla/5.0"}
 
-    # 1. Famous Market Websites (Google News RSS)
     try:
         clean_name = company_name.replace("Limited", "").replace("Ltd.", "").strip()
         query = urllib.parse.quote(f"{clean_name} OR {symbol} share news India")
@@ -144,7 +143,6 @@ def fetch_multi_source_news(
     except Exception:
         pass
 
-    # 2. Company Official Website
     if include_company_site and website and website.startswith("http"):
         try:
             resp = requests.get(website, headers=headers, timeout=6)
@@ -185,7 +183,6 @@ def fetch_multi_source_news(
         except Exception:
             pass
 
-    # 3. yfinance News (Backup)
     try:
         raw_news = yf.Ticker(symbol).news or []
         for n in raw_news[:3]:
@@ -223,7 +220,6 @@ def compute_projections(
     daily_vol = float(daily_ret.tail(60).std()) if len(daily_ret) >= 10 else 0.015
     daily_vol = max(0.008, min(0.05, daily_vol))
 
-    # 1 Month (~21 trading days) expected volatility range
     move_1m_pct = round(daily_vol * math.sqrt(21) * 100, 2)
     move_1m_pct = max(4.0, min(35.0, move_1m_pct))
 
@@ -495,7 +491,7 @@ def get_gujarati_analysis(data: dict) -> str:
 
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return """
+    return r"""
 <!DOCTYPE html>
 <html lang="gu">
 <head>

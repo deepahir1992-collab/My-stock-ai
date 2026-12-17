@@ -12,7 +12,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-app = FastAPI(title="Stock AI Research API (Gemini + OpenRouter)")
+app = FastAPI(title="Stock AI Research API (Gemini + OpenRouter + 15D Table)")
 
 # --- API Keys (Render Environment Variables માંથી લેવાશે) ---
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -437,7 +437,7 @@ def home():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Stock AI Research - 15D to 12M + Position (Gemini + OpenRouter)</title>
+  <title>Stock AI Research - 15D Target & Stop-Loss Table</title>
   <style>
     body { font-family: Arial, sans-serif; background: #eef3f8; color: #000000; font-size: 12px; margin: 0; padding: 14px; }
     .card { max-width: 920px; margin: auto; background: #ffffff; color: #000000; font-size: 12px; padding: 16px; border: 1px solid #cbd5e1; border-radius: 8px; }
@@ -453,16 +453,18 @@ def home():
     #detailBox .ai-card:nth-of-type(3) { background: #f0fdfa; border-left: 5px solid #0d9488; }
     #detailBox .ai-card:nth-of-type(4) { background: #f0fdf4; border-left: 5px solid #16a34a; }
     .ai-title { font-weight: bold; color: #000000; font-size: 12px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; margin-bottom: 6px; }
-    table { width: 100%; border-collapse: collapse; font-size: 12px; color: #000000; background: #ffffff; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; color: #000000; background: #ffffff; margin-top: 8px; }
     th { background: #dbeafe; color: #000000; padding: 7px 6px; text-align: left; font-size: 12px; }
     td { padding: 6px; text-align: left; border-top: 1px solid #e2e8f0; color: #000000; font-size: 12px; }
     td button { background: #0284c7; color: #ffffff; padding: 4px 8px; min-width: auto; border-radius: 4px; }
     .click-sym { color: #1d4ed8; font-weight: bold; cursor: pointer; text-decoration: underline; }
+    .tgt-cell { color: #15803d; font-weight: bold; }
+    .sl-cell { color: #b91c1c; font-weight: bold; }
   </style>
 </head>
 <body>
   <div class="card">
-    <h2>Stock AI Research (15D, 1M, 3M, 6M, 12M + Position - Gemini + OpenRouter)</h2>
+    <h2>Stock AI Research (15D Target & Stop-Loss Table + 15D to 12M + Position)</h2>
     <label>100 સુધીના શેર સિમ્બોલ (નવી લાઈન અથવા કોમાથી અલગ કરો):</label>
     <textarea id="symList" rows="5">BANKBARODA.NS
 RELIANCE.NS
@@ -471,7 +473,7 @@ HDFCBANK.NS
 INFY.NS</textarea>
     <div class="row">
       <button onclick="scanBatch()">100 શેર સ્કેન કરો (Fast Score)</button>
-      <button onclick="analyzeFirstDetail()">પહેલા શેરનું વિશ્લેષણ (15D-12M + દેવા સ્થિતિ)</button>
+      <button onclick="analyzeFirstDetail()">પહેલા શેરનું વિશ્લેષણ (15D Target/SL + 15D-12M)</button>
     </div>
     <div id="status" class="box" style="display:none;"></div>
     <div id="tableBox" class="box" style="display:none; overflow-x:auto;"></div>
@@ -551,7 +553,7 @@ INFY.NS</textarea>
       const detailEl = document.getElementById("detailBox");
       statusEl.style.display = "block";
       detailEl.style.display = "block";
-      statusEl.textContent = `${sym} માટે 15D–12M + દેવા સ્થિતિનું વિશ્લેષણ તૈયાર થઈ રહ્યું છે...`;
+      statusEl.textContent = `${sym} માટે 15D Target & Stop-Loss કોષ્ટક અને વિશ્લેષણ તૈયાર થઈ રહ્યું છે...`;
       detailEl.innerHTML = "<div class='box'>કૃપા કરીને થોડી રાહ જુઓ...</div>";
 
       try {
@@ -575,11 +577,36 @@ INFY.NS</textarea>
         }
         const f = d.fundamentals || {};
         const proj = d.projections || {};
+        const p15 = proj["15d"] || {};
+
         const hLines = ["15d", "1m", "3m", "6m", "12m"].map(k => {
           const item = proj[k] || {};
           return `• ${item.label || k}: Range +${item.up_pct}% (₹${item.up_price}) / -${item.down_pct}% (₹${item.down_price}) | Target ₹${item.target_price} (+${item.target_pct}%) | SL ₹${item.stoploss_price} (-${item.stoploss_pct}%)`;
         }).join("\n");
         const newsStr = (d.news || []).map(n => `• ${n.title} (${n.publisher})`).join("\n") || "સમાચાર મળ્યા નથી.";
+
+        const t15Table = `
+          <table>
+            <thead>
+              <tr>
+                <th>સમયગાળો</th>
+                <th>હાલનો ભાવ</th>
+                <th>15D રેન્જ</th>
+                <th>15D Target</th>
+                <th>15D Stop-Loss</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><b>15 દિવસ (15D)</b></td>
+                <td>₹${d.price}</td>
+                <td>₹${p15.down_price ?? "-"} (-${p15.down_pct ?? "-"}%) થી ₹${p15.up_price ?? "-"} (+${p15.up_pct ?? "-"}%)</td>
+                <td class="tgt-cell">₹${p15.target_price ?? "-"} (+${p15.target_pct ?? "-"}%)</td>
+                <td class="sl-cell">₹${p15.stoploss_price ?? "-"} (-${p15.stoploss_pct ?? "-"}%)</td>
+              </tr>
+            </tbody>
+          </table>
+        `;
 
         statusEl.textContent = `${d.company_name} (${d.symbol}) નું વિશ્લેષણ પૂર્ણ.`;
         detailEl.innerHTML = `
@@ -587,7 +614,10 @@ INFY.NS</textarea>
 <b>દેવા સ્થિતિ:</b> ${f.debt_status || "-"} | Current Ratio: ${f.current_ratio ?? "-"} | ROE: ${f.roe_pct ?? "-"}% | Profit Margin: ${f.profit_margin_pct ?? "-"}% | P/E: ${f.pe_ratio ?? "-"}
 <b>Returns:</b> 5D ${d.return_5d_pct}% | 15D ${d.return_15d_pct}% | 1M ${d.return_1m_pct}% | 3M ${d.return_3m_pct}% | 6M ${d.return_6m_pct}% | 12M ${d.return_12m_pct}% | RSI: ${d.rsi}
 
-<b>સમયગાળા મુજબ અંદાજ:</b>
+<b>15 દિવસ માટે Target અને Stop-Loss કોષ્ટક:</b>
+${t15Table}
+
+<b>બધા સમયગાળા (15D થી 12M) નો અંદાજ:</b>
 ${hLines}
 
 <b>મળેલા સમાચાર:</b>

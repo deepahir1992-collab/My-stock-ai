@@ -372,13 +372,15 @@ def get_stock_analysis_data(
     company_name = symbol
     website = ""
     info = {}
-    try:
-        info = ticker.info or {}
-        sector = info.get("sector") or "Unknown"
-        company_name = info.get("shortName") or info.get("longName") or symbol
-        website = info.get("website") or ""
-    except Exception:
-        pass
+    # માત્ર Detail રિપોર્ટ (include_macro=True) વખતે જ ticker.info કોલ કરો
+    if include_macro:
+        try:
+            info = ticker.info or {}
+            sector = info.get("sector") or "Unknown"
+            company_name = info.get("shortName") or info.get("longName") or symbol
+            website = info.get("website") or ""
+        except Exception:
+            pass
 
     last_price = float(close.iloc[-1])
     ret_5d = pct_change_safe(close, 5)

@@ -1,0 +1,29 @@
+name: Android APK Build v6
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Flet
+        run: pip install "flet==0.24.1"
+
+      - name: Build APK from flet_app directory
+        run: flet build apk flet_app --yes --org com.stockai.research --project StockAIResearch
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: stock-ai-research-apk-v6
+          path: build/apk/*.apk

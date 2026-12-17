@@ -1,4 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 import math
 import os
 import urllib.parse
@@ -6,14 +6,14 @@ import xml.etree.ElementTree as ET
 
 from bs4 import BeautifulSoup
 from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from google import genai
 import numpy as np
 import pandas as pd
 import requests
 import yfinance as yf
 
-app = FastAPI(title="Stock AI Research API (Fast Parallel Multi-Horizon - 4 AI)")
+app = FastAPI(title="Stock AI Research API (Stable Parallel Multi-Horizon - 4 AI)")
 
 # --- API Keys (Render Environment Variables માંથી લેવાશે) ---
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -75,16 +75,23 @@ def fetch_macro_indicators() -> dict:
         "india_vix": "^INDIAVIX",
     }
     result = {}
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    pool = ThreadPoolExecutor(max_workers=6)
+    try:
         futures = [
             pool.submit(fetch_single_macro, k, s) for k, s in macro_symbols.items()
         ]
-        for fut in as_completed(futures, timeout=12):
-            try:
-                k, val = fut.result(timeout=8)
-                result[k] = val
-            except Exception:
-                pass
+        try:
+            for fut in as_completed(futures, timeout=10):
+                try:
+                    k, val = fut.result(timeout=1)
+                    result[k] = val
+                except Exception:
+                    pass
+        except FuturesTimeoutError:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
     for k, s in macro_symbols.items():
         if k not in result:
             result[k] = {
@@ -412,7 +419,8 @@ def get_stock_analysis_data(
     fundamentals = extract_company_fundamentals(info)
 
     if include_macro:
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
             f_news = pool.submit(
                 fetch_multi_source_news,
                 symbol,
@@ -422,13 +430,15 @@ def get_stock_analysis_data(
             )
             f_macro = pool.submit(fetch_macro_indicators)
             try:
-                news_items = f_news.result(timeout=8)
+                news_items = f_news.result(timeout=7)
             except Exception:
                 news_items = []
             try:
-                macro = f_macro.result(timeout=12)
+                macro = f_macro.result(timeout=11)
             except Exception:
                 macro = {}
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     else:
         news_items = []
         macro = {}
@@ -569,7 +579,7 @@ def call_gemini(prompt: str) -> str:
 def call_groq(prompt: str) -> str:
     if not GROQ_API_KEY:
         return "GROQ_API_KEY સેટ કરેલી નથી."
-    models = ["llama-3.3-70b-versatile", "qwen/qwen3-32b"]
+    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b"]
     last_err = None
     for model_name in models:
         try:
@@ -586,10 +596,9 @@ def call_groq(prompt: str) -> str:
                 },
                 timeout=16,
             )
-            if r.status_code in [400, 404, 429]:
-                last_err = f"{r.status_code} for model {model_name}"
+            if r.status_code != 200:
+                last_err = f"{r.status_code} ({model_name}): {r.text[:140]}"
                 continue
-            r.raise_for_status()
             return r.json()["choices"][0]["message"]["content"]
         except Exception as e:
             last_err = e
@@ -621,10 +630,9 @@ def call_openrouter(prompt: str) -> str:
                 },
                 timeout=16,
             )
-            if r.status_code in [404, 429]:
-                last_err = f"{r.status_code} for model {model_name}"
+            if r.status_code != 200:
+                last_err = f"{r.status_code} ({model_name})"
                 continue
-            r.raise_for_status()
             return r.json()["choices"][0]["message"]["content"]
         except Exception as e:
             last_err = e
@@ -687,25 +695,32 @@ def get_four_ai_analysis(data: dict) -> dict:
     prompt = build_prompt_multi_horizon(data)
 
     results = {
-        "gemini": "Gemini Timeout",
-        "groq": "Groq Timeout",
-        "openrouter": "OpenRouter Timeout",
-        "mistral": "Mistral Timeout",
+        "gemini": "Gemini Timeout (સમયમર્યાદા પૂરી થઈ)",
+        "groq": "Groq Timeout (સમયમર્યાદા પૂરી થઈ)",
+        "openrouter": "OpenRouter Timeout (સમયમર્યાદા પૂરી થઈ)",
+        "mistral": "Mistral Timeout (સમયમર્યાદા પૂરી થઈ)",
     }
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
         futs = {
             pool.submit(call_gemini, prompt): "gemini",
             pool.submit(call_groq, prompt): "groq",
             pool.submit(call_openrouter, prompt): "openrouter",
             pool.submit(call_mistral, prompt): "mistral",
         }
-        for fut in as_completed(futs, timeout=28):
-            key = futs[fut]
-            try:
-                results[key] = fut.result(timeout=22)
-            except Exception as e:
-                results[key] = f"{key.capitalize()} Error: {e}"
+        try:
+            for fut in as_completed(futs, timeout=25):
+                key = futs[fut]
+                try:
+                    results[key] = fut.result(timeout=1)
+                except Exception as e:
+                    results[key] = f"{key.capitalize()} Error: {e}"
+        except FuturesTimeoutError:
+            # જો કોઈ AI 25 સેકન્ડમાં ન આવે તો પણ ક્રેશ ન થાય
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     combined_summary = build_combined_summary(
         data["symbol"],
@@ -921,7 +936,9 @@ INFY.NS</textarea>
         statusEl.textContent = `સ્કેન ચાલુ છે: ${i + 1} / ${symbols.length} (${sym})...`;
         try {
           const res = await fetch(`/analyze-fast?symbol=${encodeURIComponent(sym)}`);
-          const d = await res.json();
+          const txt = await res.text();
+          let d = {};
+          try { d = JSON.parse(txt); } catch (e) { d = { error: txt }; }
           if (d.error) {
             rows.push({ symbol: sym, price: null, ret15: "-", ret12m: "-", rsi: "-", score: -1 });
           } else {
@@ -958,7 +975,16 @@ INFY.NS</textarea>
 
       try {
         const res = await fetch(`/analyze?symbol=${encodeURIComponent(sym)}`);
-        const payload = await res.json();
+        const rawText = await res.text();
+        let payload = null;
+        try {
+          payload = JSON.parse(rawText);
+        } catch (jsonErr) {
+          statusEl.textContent = "સર્વર તરફથી ભૂલ આવી.";
+          detailEl.innerHTML = `<div class='box'>સર્વર રિસ્પોન્સ (JSON નથી): ${rawText}</div>`;
+          return;
+        }
+
         const d = payload.data || {};
         const ai = payload.ai_analyses || {};
         if (d.error) {
@@ -1004,18 +1030,27 @@ ${newsStr}</div>
 
 @app.get("/analyze-fast")
 def analyze_fast(symbol: str = "BANKBARODA.NS"):
-    return get_stock_analysis_data(
-        symbol.strip().upper(), include_macro=False, include_company_site=False
-    )
+    try:
+        return get_stock_analysis_data(
+            symbol.strip().upper(), include_macro=False, include_company_site=False
+        )
+    except Exception as e:
+        return JSONResponse(status_code=200, content={"error": f"Fast Scan Error: {e}"})
 
 
 @app.get("/analyze")
 def analyze_stock(symbol: str = "BANKBARODA.NS"):
-    stock_data = get_stock_analysis_data(
-        symbol.strip().upper(), include_macro=True, include_company_site=True
-    )
-    ai_analyses = get_four_ai_analysis(stock_data)
-    return {
-        "data": stock_data,
-        "ai_analyses": ai_analyses,
-    }
+    try:
+        stock_data = get_stock_analysis_data(
+            symbol.strip().upper(), include_macro=True, include_company_site=True
+        )
+        ai_analyses = get_four_ai_analysis(stock_data)
+        return {
+            "data": stock_data,
+            "ai_analyses": ai_analyses,
+        }
+    except Exception as e:
+        return JSONResponse(
+            status_code=200,
+            content={"data": {"error": f"Analysis Error: {e}"}, "ai_analyses": {}},
+        )

@@ -13,7 +13,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-app = FastAPI(title="Stock AI Research API (Stable Parallel Multi-Horizon - 4 AI)")
+app = FastAPI(title="Stock AI Research API (Multi-Horizon + Fundamentals - 4 AI)")
 
 # --- API Keys (Render Environment Variables માંથી લેવાશે) ---
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -562,7 +562,7 @@ def build_prompt_multi_horizon(data: dict) -> str:
 def call_gemini(prompt: str) -> str:
     if not gemini_client:
         return "GEMINI_API_KEY સેટ કરેલી નથી."
-    candidate_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    candidate_models = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
     last_err = None
     for model_name in candidate_models:
         try:
@@ -579,7 +579,7 @@ def call_gemini(prompt: str) -> str:
 def call_groq(prompt: str) -> str:
     if not GROQ_API_KEY:
         return "GROQ_API_KEY સેટ કરેલી નથી."
-    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen/qwen3-32b"]
+    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
     last_err = None
     for model_name in models:
         try:
@@ -594,7 +594,7 @@ def call_groq(prompt: str) -> str:
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.3,
                 },
-                timeout=16,
+                timeout=22,
             )
             if r.status_code != 200:
                 last_err = f"{r.status_code} ({model_name}): {r.text[:140]}"
@@ -609,8 +609,8 @@ def call_openrouter(prompt: str) -> str:
     if not OPENROUTER_API_KEY:
         return "OPENROUTER_API_KEY સેટ કરેલી નથી."
     models = [
-        "meta-llama/llama-3.3-70b-instruct:free",
         "openrouter/free",
+        "meta-llama/llama-3.3-70b-instruct:free",
     ]
     last_err = None
     for model_name in models:
@@ -628,7 +628,7 @@ def call_openrouter(prompt: str) -> str:
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.3,
                 },
-                timeout=16,
+                timeout=25,
             )
             if r.status_code != 200:
                 last_err = f"{r.status_code} ({model_name})"
@@ -654,7 +654,7 @@ def call_mistral(prompt: str) -> str:
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.3,
             },
-            timeout=16,
+            timeout=20,
         )
         if r.status_code == 402:
             return (
@@ -675,7 +675,7 @@ def build_combined_summary(
     mistral_txt: str,
 ) -> str:
     summary_prompt = f"""
-{symbol} માટે 15D, 1M, 3M, 6M અને 12M ના AI વિશ્લેષણોનો **એક જ સંયુક્ત સારાંશ (Combined Summary)** સરળ ગુજરાતીમાં આપો (Error કે 402/404 નોંધ હોય તો તેને અવગણીને સફળ AI ના આધારે આપો):
+{symbol} માટે 15D, 1M, 3M, 6M અને 12M ના AI વિશ્લેષણોનો **એક જ સંયુક્ત સારાંશ (Combined Summary)** સરળ ગુજરાતીમાં આપો (Error કે 402/404/Timeout નોંધ હોય તો તેને અવગણીને સફળ AI ના આધારે આપો):
 1) **એકંદર મત:** Positive / Neutral / Negative
 2) **કંપનીની દેવાદાર અને આર્થિક સ્થિતિ**
 3) **15D થી 12M નો મુખ્ય ટ્રેન્ડ**
@@ -686,6 +686,12 @@ Groq: {groq_txt[:2200]}
 OpenRouter: {openrouter_txt[:2200]}
 Mistral: {mistral_txt[:1200]}
 """
+    if not gemini_txt.startswith("Gemini Error") and not gemini_txt.startswith("Gemini Timeout"):
+        return call_gemini(summary_prompt)
+    if not groq_txt.startswith("Groq Error") and not groq_txt.startswith("Groq Timeout"):
+        return call_groq(summary_prompt)
+    if not openrouter_txt.startswith("OpenRouter Error") and not openrouter_txt.startswith("OpenRouter Timeout"):
+        return call_openrouter(summary_prompt)
     return call_gemini(summary_prompt)
 
 
@@ -710,14 +716,13 @@ def get_four_ai_analysis(data: dict) -> dict:
             pool.submit(call_mistral, prompt): "mistral",
         }
         try:
-            for fut in as_completed(futs, timeout=25):
+            for fut in as_completed(futs, timeout=32):
                 key = futs[fut]
                 try:
                     results[key] = fut.result(timeout=1)
                 except Exception as e:
                     results[key] = f"{key.capitalize()} Error: {e}"
         except FuturesTimeoutError:
-            # જો કોઈ AI 25 સેકન્ડમાં ન આવે તો પણ ક્રેશ ન થાય
             pass
     finally:
         pool.shutdown(wait=False, cancel_futures=True)

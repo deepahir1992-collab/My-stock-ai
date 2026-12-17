@@ -13,7 +13,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-app = FastAPI(title="Stock AI Research API (15 Days - 4 AI)")
+app = FastAPI(title="Stock AI Research API (Multi-Horizon + Fundamentals - 4 AI)")
 
 # --- API Keys (Render Environment Variables માંથી લેવાશે) ---
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -47,7 +47,7 @@ def fetch_macro_indicators() -> dict:
     result = {}
     for key, sym in macro_symbols.items():
         try:
-            hist = yf.Ticker(sym).history(period="2mo", interval="1d")
+            hist = yf.Ticker(sym).history(period="1y", interval="1d")
             if hist is not None and not hist.empty and "Close" in hist:
                 close = hist["Close"].dropna()
                 if not close.empty:
@@ -56,6 +56,10 @@ def fetch_macro_indicators() -> dict:
                         "last": round(float(close.iloc[-1]), 2),
                         "chg_5d_pct": pct_change_safe(close, 5),
                         "chg_15d_pct": pct_change_safe(close, 11),
+                        "chg_1m_pct": pct_change_safe(close, 21),
+                        "chg_3m_pct": pct_change_safe(close, 63),
+                        "chg_6m_pct": pct_change_safe(close, 126),
+                        "chg_12m_pct": pct_change_safe(close, 250),
                     }
                     continue
         except Exception:
@@ -65,6 +69,10 @@ def fetch_macro_indicators() -> dict:
             "last": None,
             "chg_5d_pct": 0.0,
             "chg_15d_pct": 0.0,
+            "chg_1m_pct": 0.0,
+            "chg_3m_pct": 0.0,
+            "chg_6m_pct": 0.0,
+            "chg_12m_pct": 0.0,
         }
     return result
 
@@ -114,6 +122,60 @@ def analyze_candles(df: pd.DataFrame) -> dict:
         "day_close": round(close_p, 2),
         "gap_vs_prev_close_pct": gap_pct,
         "volume_vs_20d_avg": vol_ratio,
+    }
+
+
+def extract_company_fundamentals(info: dict) -> dict:
+    info = info or {}
+    debt_to_equity = info.get("debtToEquity")
+    total_debt = info.get("totalDebt")
+    total_cash = info.get("totalCash")
+    current_ratio = info.get("currentRatio")
+    roe = info.get("returnOnEquity")
+    roa = info.get("returnOnAssets")
+    profit_margins = info.get("profitMargins")
+    pe_ratio = info.get("trailingPE")
+    pb_ratio = info.get("priceToBook")
+    market_cap = info.get("marketCap")
+
+    dte_val = (
+        round(float(debt_to_equity) / 100.0, 2)
+        if isinstance(debt_to_equity, (int, float))
+        else None
+    )
+    if dte_val is None:
+        debt_status = "ડેટા ઉપલબ્ધ નથી"
+    elif dte_val < 0.5:
+        debt_status = f"ખૂબ ઓછું દેવું / મજબૂત (D/E: {dte_val}x)"
+    elif dte_val <= 1.5:
+        debt_status = f"મધ્યમ દેવું (D/E: {dte_val}x)"
+    else:
+        debt_status = f"વધુ દેવું / સાવચેતી જરૂરી (D/E: {dte_val}x)"
+
+    return {
+        "debt_to_equity_x": dte_val,
+        "debt_status": debt_status,
+        "total_debt": total_debt,
+        "total_cash": total_cash,
+        "current_ratio": round(float(current_ratio), 2)
+        if isinstance(current_ratio, (int, float))
+        else None,
+        "roe_pct": round(float(roe) * 100, 2)
+        if isinstance(roe, (int, float))
+        else None,
+        "roa_pct": round(float(roa) * 100, 2)
+        if isinstance(roa, (int, float))
+        else None,
+        "profit_margin_pct": round(float(profit_margins) * 100, 2)
+        if isinstance(profit_margins, (int, float))
+        else None,
+        "pe_ratio": round(float(pe_ratio), 2)
+        if isinstance(pe_ratio, (int, float))
+        else None,
+        "pb_ratio": round(float(pb_ratio), 2)
+        if isinstance(pb_ratio, (int, float))
+        else None,
+        "market_cap": market_cap,
     }
 
 
@@ -221,16 +283,13 @@ def fetch_multi_source_news(
     return items[:8]
 
 
-def compute_15d_projections(
+def compute_multi_horizon_projections(
     df: pd.DataFrame, price: float, rsi: float, macd_bullish: bool
 ) -> dict:
     close = df["Close"].dropna()
     daily_ret = close.pct_change().dropna()
-    daily_vol = float(daily_ret.tail(30).std()) if len(daily_ret) >= 10 else 0.015
+    daily_vol = float(daily_ret.tail(60).std()) if len(daily_ret) >= 10 else 0.015
     daily_vol = max(0.008, min(0.05, daily_vol))
-
-    move_15d_pct = round(daily_vol * math.sqrt(11) * 100, 2)
-    move_15d_pct = max(2.5, min(25.0, move_15d_pct))
 
     bias = 0.0
     bias += 0.35 if macd_bullish else -0.35
@@ -243,46 +302,55 @@ def compute_15d_projections(
     else:
         bias -= 0.15
 
-    up_15d_pct = round(move_15d_pct * (1.0 + max(0.0, bias * 0.45)), 2)
-    down_15d_pct = round(move_15d_pct * (1.0 + max(0.0, -bias * 0.45)), 2)
-
-    recent_low_11 = (
-        float(df["Low"].tail(11).min())
-        if "Low" in df.columns
-        else price * (1 - move_15d_pct / 100.0)
-    )
-
-    target_15d_pct = round(max(2.0, up_15d_pct * 0.85), 2)
-    sl_15d_pct = round(
-        max(
-            1.8,
-            min(
-                down_15d_pct,
-                abs((price - recent_low_11) / price) * 100
-                if price > recent_low_11
-                else down_15d_pct,
-            ),
-        ),
-        2,
-    )
-
-    return {
-        "horizon_days": 15,
-        "range_15d": {
-            "up_pct": up_15d_pct,
-            "down_pct": down_15d_pct,
-            "up_price": round(price * (1 + up_15d_pct / 100.0), 2),
-            "down_price": round(price * (1 - down_15d_pct / 100.0), 2),
-        },
-        "target_15d": {
-            "target_pct": target_15d_pct,
-            "target_price": round(price * (1 + target_15d_pct / 100.0), 2),
-        },
-        "stoploss_15d": {
-            "stoploss_pct": sl_15d_pct,
-            "stoploss_price": round(price * (1 - sl_15d_pct / 100.0), 2),
-        },
+    horizons = {
+        "15d": {"label": "15 દિવસ", "trading_days": 11, "min_m": 2.5, "max_m": 25.0},
+        "1m": {"label": "1 મહિનો", "trading_days": 21, "min_m": 4.0, "max_m": 35.0},
+        "3m": {"label": "3 મહિના", "trading_days": 63, "min_m": 7.0, "max_m": 55.0},
+        "6m": {"label": "6 મહિના", "trading_days": 126, "min_m": 10.0, "max_m": 80.0},
+        "12m": {"label": "12 મહિના", "trading_days": 250, "min_m": 15.0, "max_m": 120.0},
     }
+
+    out = {}
+    for key, cfg in horizons.items():
+        td = cfg["trading_days"]
+        move_pct = round(daily_vol * math.sqrt(td) * 100, 2)
+        move_pct = max(cfg["min_m"], min(cfg["max_m"], move_pct))
+
+        up_pct = round(move_pct * (1.0 + max(0.0, bias * 0.45)), 2)
+        down_pct = round(move_pct * (1.0 + max(0.0, -bias * 0.45)), 2)
+
+        recent_low = (
+            float(df["Low"].tail(td).min())
+            if "Low" in df.columns
+            else price * (1 - move_pct / 100.0)
+        )
+        target_pct = round(max(2.0, up_pct * 0.85), 2)
+        sl_pct = round(
+            max(
+                1.8,
+                min(
+                    down_pct,
+                    abs((price - recent_low) / price) * 100
+                    if price > recent_low
+                    else down_pct,
+                ),
+            ),
+            2,
+        )
+
+        out[key] = {
+            "label": cfg["label"],
+            "up_pct": up_pct,
+            "down_pct": down_pct,
+            "up_price": round(price * (1 + up_pct / 100.0), 2),
+            "down_price": round(price * (1 - down_pct / 100.0), 2),
+            "target_pct": target_pct,
+            "target_price": round(price * (1 + target_pct / 100.0), 2),
+            "stoploss_pct": sl_pct,
+            "stoploss_price": round(price * (1 - sl_pct / 100.0), 2),
+        }
+
+    return out
 
 
 def get_stock_analysis_data(
@@ -291,7 +359,7 @@ def get_stock_analysis_data(
     include_company_site: bool = True,
 ) -> dict:
     ticker = yf.Ticker(symbol)
-    df = ticker.history(period="6mo", interval="1d")
+    df = ticker.history(period="1y", interval="1d")
     if df is None or df.empty:
         return {"error": f"{symbol} માટે હિસ્ટોરિકલ ડેટા મળ્યો નથી."}
 
@@ -303,6 +371,7 @@ def get_stock_analysis_data(
     sector = "Unknown"
     company_name = symbol
     website = ""
+    info = {}
     try:
         info = ticker.info or {}
         sector = info.get("sector") or "Unknown"
@@ -314,6 +383,11 @@ def get_stock_analysis_data(
     last_price = float(close.iloc[-1])
     ret_5d = pct_change_safe(close, 5)
     ret_15d = pct_change_safe(close, 11)
+    ret_1m = pct_change_safe(close, 21)
+    ret_3m = pct_change_safe(close, 63)
+    ret_6m = pct_change_safe(close, 126)
+    ret_12m = pct_change_safe(close, 250)
+
     high_52w = round(float(df["High"].max()), 2)
     low_52w = round(float(df["Low"].min()), 2)
     dma_20 = round(float(close.tail(20).mean()), 2)
@@ -337,11 +411,12 @@ def get_stock_analysis_data(
     macd_bullish = bool(macd.iloc[-1] > signal.iloc[-1])
 
     candle_info = analyze_candles(df)
+    fundamentals = extract_company_fundamentals(info)
     news_items = fetch_multi_source_news(
         symbol, company_name, website, include_company_site=include_company_site
     )
     macro = fetch_macro_indicators() if include_macro else {}
-    projections = compute_15d_projections(df, last_price, rsi, macd_bullish)
+    projections = compute_multi_horizon_projections(df, last_price, rsi, macd_bullish)
 
     score = 5.0
     if rsi < 30:
@@ -389,6 +464,10 @@ def get_stock_analysis_data(
         "price": round(last_price, 2),
         "return_5d_pct": ret_5d,
         "return_15d_pct": ret_15d,
+        "return_1m_pct": ret_1m,
+        "return_3m_pct": ret_3m,
+        "return_6m_pct": ret_6m,
+        "return_12m_pct": ret_12m,
         "high_52w": high_52w,
         "low_52w": low_52w,
         "dma_20": dma_20,
@@ -396,14 +475,15 @@ def get_stock_analysis_data(
         "rsi": rsi,
         "macd_bullish": macd_bullish,
         "candle": candle_info,
+        "fundamentals": fundamentals,
         "news": news_items,
         "macro": macro,
-        "projections_15d": projections,
+        "projections": projections,
         "preliminary_score_out_of_10": score,
     }
 
 
-def build_prompt_15d(data: dict) -> str:
+def build_prompt_multi_horizon(data: dict) -> str:
     news_text = (
         "\n".join(
             [
@@ -415,29 +495,40 @@ def build_prompt_15d(data: dict) -> str:
     )
     m = data.get("macro", {})
     c = data["candle"]
-    p = data["projections_15d"]
-    r15 = p["range_15d"]
-    t15 = p["target_15d"]
-    sl15 = p["stoploss_15d"]
+    f = data.get("fundamentals", {})
+    proj = data.get("projections", {})
+
+    def fmt_p(k: str) -> str:
+        item = proj.get(k, {})
+        return (
+            f"{item.get('label', k)}: Range +{item.get('up_pct')}% (₹{item.get('up_price')}) / "
+            f"-{item.get('down_pct')}% (₹{item.get('down_price')}), "
+            f"Target ₹{item.get('target_price')} (+{item.get('target_pct')}%), "
+            f"SL ₹{item.get('stoploss_price')} (-{item.get('stoploss_pct')}%)"
+        )
+
+    horizons_block = "\n".join(
+        [fmt_p("15d"), fmt_p("1m"), fmt_p("3m"), fmt_p("6m"), fmt_p("12m")]
+    )
 
     return f"""
-તમે એક શેરબજાર ડેટા વિશ્લેષક છો. નાણાકીય સલાહ (buy/sell call) આપ્યા વગર **માત્ર આગામી 15 દિવસ (15 Days Short-Term View)** ના આધારે બરાબર નીચેના ક્રમમાં ટૂંકું અને સ્પષ્ટ વિશ્લેષણ કરો (શૈક્ષણિક/વિશ્લેષણાત્મક માહિતી):
-1) તાજા સમાચાર અને ઇવેન્ટ્સ (15 દિવસની Positive / Negative / Neutral અસર).
-2) રાષ્ટ્રીય અને આંતરરાષ્ટ્રીય અર્થતંત્રની 15-દિવસીય અસર (Nifty 50, VIX, USD/INR, Crude Oil, DXY, S&P 500).
-3) જૂનો ડેટા અને કેન્ડલ ચાર્ટ (5D/15D વળતર, 20-DMA/50-DMA, RSI, MACD, કેન્ડલ પેટર્ન, Volume).
-4) 15D રેન્જ (Up +{r15['up_pct']}% ₹{r15['up_price']} / Down -{r15['down_pct']}% ₹{r15['down_price']}), 15D Target ₹{t15['target_price']} (+{t15['target_pct']}%), 15D Stop-Loss ₹{sl15['stoploss_price']} (-{sl15['stoploss_pct']}%).
-5) 15-દિવસીય અંતિમ સ્કોર (Final Score - 0 થી 10 માંથી) અને ટૂંકું કારણ (પ્રારંભિક સ્કોર {data['preliminary_score_out_of_10']}/10).
+તમે એક શેરબજાર અને કંપની ફંડામેન્ટલ વિશ્લેષક છો. નાણાકીય સલાહ (buy/sell call) આપ્યા વગર **15 દિવસ, 1 મહિનો, 3 મહિના, 6 મહિના અને 12 મહિના** માટે નીચેના મુદ્દાઓમાં સ્પષ્ટ ગુજરાતી વિશ્લેષણ આપો:
+1) **કંપનીની સ્થિતિ અને દેવાદાર (Debt & Position Analysis):** કંપની પર કેટલું દેવું છે (Debt-to-Equity), કેશ/લિક્વિડિટી (Current Ratio), નફાકારકતા (ROE, Profit Margin, P/E) અને એકંદર બિઝનેસ પોઝિશન કેવી છે.
+2) **તાજા સમાચાર અને મેક્રો અસર:** સમાચાર, Nifty 50, VIX, USD/INR, Crude Oil, DXY, S&P 500 ની અસર.
+3) **ટેકનિકલ અને કેન્ડલ સ્થિતિ:** 5D/15D/1M/3M/6M/12M વળતર, 20-DMA/50-DMA, RSI, MACD, કેન્ડલ અને Volume.
+4) **સમયગાળા મુજબ અંદાજ (15 દિવસ, 1 મહિનો, 3 મહિના, 6 મહિના, 12 મહિના):** દરેક સમયગાળા માટે રેન્જ, Target અને Stop-Loss.
+5) **સ્કોર (0 થી 10):** ટૂંકા અને લાંબા ગાળા માટે સ્કોર અને ટૂંકું કારણ (પ્રારંભિક સ્કોર {data['preliminary_score_out_of_10']}/10).
 
-ડેટા ({data['company_name']} / {data['symbol']} | Sector: {data['sector']}):
-- ભાવ: ₹{data['price']} | 5D: {data['return_5d_pct']}% | 15D: {data['return_15d_pct']}%
-- 52W High/Low: ₹{data['high_52w']} / ₹{data['low_52w']} | 20-DMA: ₹{data['dma_20']} | 50-DMA: ₹{data['dma_50']}
-- RSI (14): {data['rsi']} | MACD Bullish: {data['macd_bullish']}
-- કેન્ડલ: {c['last_candle']}, {c['pattern_hint']} | O: ₹{c['day_open']}, H: ₹{c['day_high']}, L: ₹{c['day_low']}, C: ₹{c['day_close']} | Vol: {c['volume_vs_20d_avg']}x
-- Macro: Nifty ({m.get('nifty_50', {}).get('last')} | 15d: {m.get('nifty_50', {}).get('chg_15d_pct')}%), VIX ({m.get('india_vix', {}).get('last')} | 5d: {m.get('india_vix', {}).get('chg_5d_pct')}%), USD/INR ({m.get('usd_inr', {}).get('last')}), Crude ({m.get('crude_oil_wti', {}).get('last')} | 15d: {m.get('crude_oil_wti', {}).get('chg_15d_pct')}%), DXY ({m.get('us_dollar_index', {}).get('last')}), S&P 500 ({m.get('sp500', {}).get('last')})
+કંપની ડેટા ({data['company_name']} / {data['symbol']} | Sector: {data['sector']}):
+- ભાવ: ₹{data['price']} | 52W High/Low: ₹{data['high_52w']} / ₹{data['low_52w']}
+- Returns: 5D {data['return_5d_pct']}% | 15D {data['return_15d_pct']}% | 1M {data['return_1m_pct']}% | 3M {data['return_3m_pct']}% | 6M {data['return_6m_pct']}% | 12M {data['return_12m_pct']}%
+- Technical: 20-DMA ₹{data['dma_20']} | 50-DMA ₹{data['dma_50']} | RSI {data['rsi']} | MACD Bullish {data['macd_bullish']} | Candle: {c['last_candle']}, {c['pattern_hint']} | Vol: {c['volume_vs_20d_avg']}x
+- Fundamentals: {f.get('debt_status')} | Total Debt: {f.get('total_debt')} | Total Cash: {f.get('total_cash')} | Current Ratio: {f.get('current_ratio')} | ROE: {f.get('roe_pct')}% | Profit Margin: {f.get('profit_margin_pct')}% | P/E: {f.get('pe_ratio')} | P/B: {f.get('pb_ratio')}
+- Macro: Nifty {m.get('nifty_50', {}).get('last')} (15d {m.get('nifty_50', {}).get('chg_15d_pct')}%, 12m {m.get('nifty_50', {}).get('chg_12m_pct')}%), VIX {m.get('india_vix', {}).get('last')}, USD/INR {m.get('usd_inr', {}).get('last')}, Crude {m.get('crude_oil_wti', {}).get('last')}, DXY {m.get('us_dollar_index', {}).get('last')}, S&P 500 {m.get('sp500', {}).get('last')}
+- Projections:
+{horizons_block}
 - સમાચાર:
 {news_text}
-
-જવાબ સ્પષ્ટ અને સરળ ગુજરાતીમાં આપો.
 """
 
 
@@ -474,34 +565,34 @@ def call_gemini(prompt: str) -> str:
 def call_groq(prompt: str) -> str:
     if not GROQ_API_KEY:
         return "GROQ_API_KEY સેટ કરેલી નથી."
-    urls = [
-        "https://api.groq.com/openai/v1/chat/completions",
+    models = [
+        "llama-3.3-70b-versatile",
+        "qwen/qwen3-32b",
+        "gemma2-9b-it",
     ]
-    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
     last_err = None
-    for url in urls:
-        for model_name in models:
-            try:
-                r = requests.post(
-                    url,
-                    headers={
-                        "Authorization": f"Bearer {GROQ_API_KEY}",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": model_name,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.3,
-                    },
-                    timeout=35,
-                )
-                if r.status_code == 404:
-                    last_err = f"404 for model {model_name} at {url}"
-                    continue
-                r.raise_for_status()
-                return r.json()["choices"][0]["message"]["content"]
-            except Exception as e:
-                last_err = e
+    for model_name in models:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.3,
+                },
+                timeout=35,
+            )
+            if r.status_code in [400, 404, 429]:
+                last_err = f"{r.status_code} for model {model_name}"
+                continue
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]["content"]
+        except Exception as e:
+            last_err = e
     return f"Groq Error: {last_err}"
 
 
@@ -577,12 +668,12 @@ def build_combined_summary(
     mistral_txt: str,
 ) -> str:
     summary_prompt = f"""
-તમારી પાસે {symbol} માટે 15 દિવસના ચાર અલગ-અલગ AI વિશ્લેષણો છે.
-કૃપા કરીને આ ચારેયનો **એક જ સંયુક્ત સારાંશ (Combined Summary)** સરળ ગુજરાતીમાં નીચેના મુદ્દાઓમાં આપો (જો કોઈ AI માં Error કે 402/404 નોંધ હોય તો તેને અવગણીને સફળ AI ના આધારે સારાંશ આપો):
+તમારી પાસે {symbol} માટે 15 દિવસ, 1M, 3M, 6M અને 12M ના AI વિશ્લેષણો છે.
+કૃપા કરીને આનો **એક જ સંયુક્ત સારાંશ (Combined Summary)** સરળ ગુજરાતીમાં નીચેના મુદ્દાઓમાં આપો (જો કોઈ AI માં Error કે 402/404 નોંધ હોય તો તેને અવગણીને સફળ AI ના આધારે સારાંશ આપો):
 1) **એકંદર મત (Consensus):** Positive / Neutral / Negative
-2) **મુખ્ય સમાન મુદ્દાઓ:** AI વિશ્લેષણ શું કહે છે
-3) **મુખ્ય જોખમ / ધ્યાનમાં રાખવા જેવી બાબતો**
-4) **15-દિવસીય સંયુક્ત સ્કોર (0 થી 10)**
+2) **કંપનીની દેવાદાર અને આર્થિક સ્થિતિનો સારાંશ**
+3) **15 દિવસથી 12 મહિના સુધીનો મુખ્ય ટ્રેન્ડ સારાંશ**
+4) **મુખ્ય જોખમ અને સંયુક્ત સ્કોર (0 થી 10)**
 
 --- 1. Gemini View ---
 {gemini_txt}
@@ -602,7 +693,7 @@ def build_combined_summary(
 def get_four_ai_analysis(data: dict) -> dict:
     if "error" in data:
         return {"error": data["error"]}
-    prompt = build_prompt_15d(data)
+    prompt = build_prompt_multi_horizon(data)
     gemini_txt = call_gemini(prompt)
     groq_txt = call_groq(prompt)
     openrouter_txt = call_openrouter(prompt)
@@ -627,31 +718,30 @@ def home():
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Stock AI Research - 15 Days (Gemini + Groq + OpenRouter + Mistral)</title>
+  <title>Stock AI Research - 15D, 1M, 3M, 6M, 12M (Gemini + Groq + OpenRouter + Mistral)</title>
   <style>
     body {
       font-family: Arial, sans-serif;
-      background: #f0f4f8;
+      background: #eef3f8;
       color: #000000;
       font-size: 12px;
       margin: 0;
-      padding: 16px;
+      padding: 14px;
     }
     .card {
-      max-width: 880px;
+      max-width: 920px;
       margin: auto;
       background: #ffffff;
       color: #000000;
       font-size: 12px;
-      padding: 18px;
+      padding: 16px;
       border: 1px solid #cbd5e1;
-      border-radius: 10px;
-      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+      border-radius: 8px;
     }
     h2 {
-      margin: 0 0 14px 0;
-      padding: 10px 14px;
-      font-size: 13px;
+      margin: 0 0 12px 0;
+      padding: 10px 12px;
+      font-size: 12px;
       color: #ffffff;
       background: linear-gradient(90deg, #1d4ed8, #0284c7);
       border-radius: 6px;
@@ -663,7 +753,7 @@ def home():
     }
     textarea {
       width: 100%;
-      padding: 10px;
+      padding: 8px;
       margin: 8px 0 12px;
       border-radius: 6px;
       border: 1px solid #94a3b8;
@@ -671,11 +761,6 @@ def home():
       color: #000000;
       font-size: 12px;
       box-sizing: border-box;
-    }
-    textarea:focus {
-      outline: none;
-      border-color: #2563eb;
-      background: #ffffff;
     }
     .row {
       display: flex;
@@ -685,24 +770,16 @@ def home():
     button {
       flex: 1;
       min-width: 180px;
-      padding: 10px 14px;
+      padding: 10px 12px;
       border: none;
       border-radius: 6px;
       font-weight: bold;
       font-size: 12px;
       cursor: pointer;
       color: #ffffff;
-      transition: opacity 0.2s;
     }
-    button:hover {
-      opacity: 0.9;
-    }
-    .row button:nth-child(1) {
-      background: #16a34a;
-    }
-    .row button:nth-child(2) {
-      background: #2563eb;
-    }
+    .row button:nth-child(1) { background: #15803d; }
+    .row button:nth-child(2) { background: #1d4ed8; }
     .box {
       margin-top: 12px;
       white-space: pre-wrap;
@@ -710,7 +787,7 @@ def home():
       background: #f8fafc;
       color: #000000;
       font-size: 12px;
-      padding: 12px;
+      padding: 10px;
       border: 1px solid #cbd5e1;
       border-radius: 6px;
     }
@@ -719,24 +796,24 @@ def home():
       color: #000000;
       font-size: 12px;
       border: 1px solid #cbd5e1;
-      padding: 12px;
+      padding: 10px;
       border-radius: 6px;
       white-space: pre-wrap;
-      line-height: 1.55;
+      line-height: 1.5;
       background: #ffffff;
     }
     #detailBox .ai-card:nth-of-type(2) { background: #eff6ff; border-left: 5px solid #2563eb; }
     #detailBox .ai-card:nth-of-type(3) { background: #f5f3ff; border-left: 5px solid #7c3aed; }
     #detailBox .ai-card:nth-of-type(4) { background: #f0fdfa; border-left: 5px solid #0d9488; }
     #detailBox .ai-card:nth-of-type(5) { background: #fff7ed; border-left: 5px solid #ea580c; }
-    #detailBox .ai-card:nth-of-type(6) { background: #f0fdf4; border-left: 5px solid #16a34a; border-color: #86efac; }
+    #detailBox .ai-card:nth-of-type(6) { background: #f0fdf4; border-left: 5px solid #16a34a; }
     .ai-title {
       font-weight: bold;
       color: #000000;
       font-size: 12px;
       border-bottom: 1px solid #cbd5e1;
-      padding-bottom: 5px;
-      margin-bottom: 8px;
+      padding-bottom: 4px;
+      margin-bottom: 6px;
     }
     table {
       width: 100%;
@@ -746,28 +823,25 @@ def home():
       background: #ffffff;
     }
     th {
-      background: #e2e8f0;
+      background: #dbeafe;
       color: #000000;
-      padding: 8px 6px;
+      padding: 7px 6px;
       text-align: left;
       font-size: 12px;
     }
     td {
-      padding: 7px 6px;
+      padding: 6px;
       text-align: left;
       border-top: 1px solid #e2e8f0;
       color: #000000;
       font-size: 12px;
     }
-    tr:hover td {
-      background: #f1f5f9;
-    }
     td button {
-      background: #0284c7 !important;
-      color: #ffffff !important;
-      padding: 4px 10px !important;
-      min-width: auto !important;
-      border-radius: 4px !important;
+      background: #0284c7;
+      color: #ffffff;
+      padding: 4px 8px;
+      min-width: auto;
+      border-radius: 4px;
     }
     .click-sym {
       color: #1d4ed8;
@@ -779,7 +853,7 @@ def home():
 </head>
 <body>
   <div class="card">
-    <h2>Stock AI Research (15 Days View - Gemini + Groq + OpenRouter + Mistral)</h2>
+    <h2>Stock AI Research (15D, 1M, 3M, 6M, 12M + Company Position - 4 AI)</h2>
     <label>100 સુધીના શેર સિમ્બોલ (નવી લાઈન અથવા કોમાથી અલગ કરો):</label>
     <textarea id="symList" rows="5">BANKBARODA.NS
 RELIANCE.NS
@@ -787,8 +861,8 @@ TCS.NS
 HDFCBANK.NS
 INFY.NS</textarea>
     <div class="row">
-      <button onclick="scanBatch()">100 શેર સ્કેન કરો (15D Fast Score)</button>
-      <button onclick="analyzeFirstDetail()">પહેલા શેરનું 4-AI વિશ્લેષણ + સારાંશ</button>
+      <button onclick="scanBatch()">100 શેર સ્કેન કરો (Fast Score)</button>
+      <button onclick="analyzeFirstDetail()">પહેલા શેરનું 4-AI વિશ્લેષણ (15D-12M + દેવા સ્થિતિ)</button>
     </div>
     <div id="status" class="box" style="display:none;"></div>
     <div id="tableBox" class="box" style="display:none; overflow-x:auto;"></div>
@@ -804,16 +878,17 @@ INFY.NS</textarea>
     function renderTable(rows) {
       const tableEl = document.getElementById("tableBox");
       rows.sort((a, b) => (b.score ?? -99) - (a.score ?? -99));
-      let html = "<table><thead><tr><th>#</th><th>Share</th><th>Price</th><th>15D %</th><th>RSI</th><th>Score</th><th>4-AI</th></tr></thead><tbody>";
+      let html = "<table><thead><tr><th>#</th><th>Share</th><th>Price</th><th>15D %</th><th>12M %</th><th>RSI</th><th>Score</th><th>4-AI</th></tr></thead><tbody>";
       rows.forEach((r, idx) => {
         html += `<tr>
           <td>${idx + 1}</td>
           <td><span class="click-sym" onclick="analyzeDetail('${r.symbol}')">${r.symbol}</span></td>
           <td>${r.price !== null ? "₹" + r.price : "Err"}</td>
           <td>${r.ret15 !== undefined ? r.ret15 + "%" : "-"}</td>
+          <td>${r.ret12m !== undefined ? r.ret12m + "%" : "-"}</td>
           <td>${r.rsi ?? "-"}</td>
           <td><b>${r.score ?? "-"}</b></td>
-          <td><button style="padding:4px 8px;min-width:auto;" onclick="analyzeDetail('${r.symbol}')">Detail</button></td>
+          <td><button onclick="analyzeDetail('${r.symbol}')">Detail</button></td>
         </tr>`;
       });
       html += "</tbody></table>";
@@ -830,27 +905,28 @@ INFY.NS</textarea>
 
       for (let i = 0; i < symbols.length; i++) {
         const sym = symbols[i];
-        statusEl.textContent = `15-દિવસીય સ્કેન ચાલુ છે: ${i + 1} / ${symbols.length} (${sym})...`;
+        statusEl.textContent = `સ્કેન ચાલુ છે: ${i + 1} / ${symbols.length} (${sym})...`;
         try {
           const res = await fetch(`/analyze-fast?symbol=${encodeURIComponent(sym)}`);
           const d = await res.json();
           if (d.error) {
-            rows.push({ symbol: sym, price: null, ret15: "-", rsi: "-", score: -1 });
+            rows.push({ symbol: sym, price: null, ret15: "-", ret12m: "-", rsi: "-", score: -1 });
           } else {
             rows.push({
               symbol: d.symbol,
               price: d.price,
               ret15: d.return_15d_pct,
+              ret12m: d.return_12m_pct,
               rsi: d.rsi,
               score: d.preliminary_score_out_of_10
             });
           }
         } catch (e) {
-          rows.push({ symbol: sym, price: null, ret15: "-", rsi: "-", score: -1 });
+          rows.push({ symbol: sym, price: null, ret15: "-", ret12m: "-", rsi: "-", score: -1 });
         }
         renderTable(rows);
       }
-      statusEl.textContent = `પૂર્ણ થયું: ${symbols.length} શેર સ્કેન થયા. 4-AI રિપોર્ટ અને સારાંશ માટે શેરના નામ પર ક્લિક કરો.`;
+      statusEl.textContent = `પૂર્ણ થયું: ${symbols.length} શેર સ્કેન થયા.`;
     }
 
     async function analyzeFirstDetail() {
@@ -864,7 +940,7 @@ INFY.NS</textarea>
       const detailEl = document.getElementById("detailBox");
       statusEl.style.display = "block";
       detailEl.style.display = "block";
-      statusEl.textContent = `${sym} માટે Gemini, Groq, OpenRouter અને Mistral નું 15-દિવસીય વિશ્લેષણ + સારાંશ તૈયાર થઈ રહ્યું છે...`;
+      statusEl.textContent = `${sym} માટે 15D, 1M, 3M, 6M, 12M + કંપનીની સ્થિતિનું 4-AI વિશ્લેષણ તૈયાર થઈ રહ્યું છે...`;
       detailEl.innerHTML = "<div class='box'>કૃપા કરીને થોડી રાહ જુઓ...</div>";
 
       try {
@@ -877,25 +953,29 @@ INFY.NS</textarea>
           detailEl.innerHTML = `<div class='box'>${d.error}</div>`;
           return;
         }
-        const p = d.projections_15d || {};
-        const r15 = p.range_15d || {};
-        const t15 = p.target_15d || {};
-        const sl15 = p.stoploss_15d || {};
+        const f = d.fundamentals || {};
+        const proj = d.projections || {};
+        const hLines = ["15d", "1m", "3m", "6m", "12m"].map(k => {
+          const item = proj[k] || {};
+          return `• ${item.label || k}: Range +${item.up_pct}% (₹${item.up_price}) / -${item.down_pct}% (₹${item.down_price}) | Target ₹${item.target_price} (+${item.target_pct}%) | SL ₹${item.stoploss_price} (-${item.stoploss_pct}%)`;
+        }).join("\n");
         const newsStr = (d.news || []).map(n => `• [${n.source}] ${n.title} (${n.publisher})`).join("\n") || "સમાચાર મળ્યા નથી.";
 
-        statusEl.textContent = `${d.company_name} (${d.symbol}) નું 4-AI વિશ્લેષણ અને સારાંશ પૂર્ણ.`;
+        statusEl.textContent = `${d.company_name} (${d.symbol}) નું વિશ્લેષણ પૂર્ણ.`;
         detailEl.innerHTML = `
-          <div class="box"><b>કંપની:</b> ${d.company_name} (${d.symbol}) | <b>સેક્ટર:</b> ${d.sector}
-<b>ભાવ:</b> ₹${d.price} | 5D: ${d.return_5d_pct}% | 15D: ${d.return_15d_pct}% | RSI: ${d.rsi} | MACD Bullish: ${d.macd_bullish}
-<b>15D અંદાજિત રેન્જ:</b> Up +${r15.up_pct}% (₹${r15.up_price}) / Down -${r15.down_pct}% (₹${r15.down_price})
-<b>15D Target:</b> ₹${t15.target_price} (+${t15.target_pct}%) | <b>15D Stop-Loss:</b> ₹${sl15.stoploss_price} (-${sl15.stoploss_pct}%)
+          <div class="box"><b>કંપની:</b> ${d.company_name} (${d.symbol}) | <b>સેક્ટર:</b> ${d.sector} | <b>ભાવ:</b> ₹${d.price}
+<b>દેવા સ્થિતિ:</b> ${f.debt_status || "-"} | Current Ratio: ${f.current_ratio ?? "-"} | ROE: ${f.roe_pct ?? "-"}% | Profit Margin: ${f.profit_margin_pct ?? "-"}% | P/E: ${f.pe_ratio ?? "-"}
+<b>Returns:</b> 5D ${d.return_5d_pct}% | 15D ${d.return_15d_pct}% | 1M ${d.return_1m_pct}% | 3M ${d.return_3m_pct}% | 6M ${d.return_6m_pct}% | 12M ${d.return_12m_pct}% | RSI: ${d.rsi}
+
+<b>સમયગાળા મુજબ અંદાજ:</b>
+${hLines}
 
 <b>મળેલા સમાચાર:</b>
 ${newsStr}</div>
-          <div class="ai-card"><div class="ai-title">1. Gemini View (15 Days)</div>${ai.gemini || ""}</div>
-          <div class="ai-card"><div class="ai-title">2. Groq View (15 Days)</div>${ai.groq || ""}</div>
-          <div class="ai-card"><div class="ai-title">3. OpenRouter View (15 Days)</div>${ai.openrouter || ""}</div>
-          <div class="ai-card"><div class="ai-title">4. Mistral View (15 Days)</div>${ai.mistral || ""}</div>
+          <div class="ai-card"><div class="ai-title">1. Gemini View (15D, 1M, 3M, 6M, 12M + Position)</div>${ai.gemini || ""}</div>
+          <div class="ai-card"><div class="ai-title">2. Groq View (15D, 1M, 3M, 6M, 12M + Position)</div>${ai.groq || ""}</div>
+          <div class="ai-card"><div class="ai-title">3. OpenRouter View (15D, 1M, 3M, 6M, 12M + Position)</div>${ai.openrouter || ""}</div>
+          <div class="ai-card"><div class="ai-title">4. Mistral View (15D, 1M, 3M, 6M, 12M + Position)</div>${ai.mistral || ""}</div>
           <div class="ai-card"><div class="ai-title">5. ચારેય AI નો સારાંશ (Combined Summary)</div>${ai.combined_summary || ""}</div>
         `;
       } catch (e) {

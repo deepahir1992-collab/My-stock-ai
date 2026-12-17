@@ -474,47 +474,71 @@ def call_gemini(prompt: str) -> str:
 def call_groq(prompt: str) -> str:
     if not GROQ_API_KEY:
         return "GROQ_API_KEY સેટ કરેલી નથી."
-    try:
-        r = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": "llama-3.3-70b-versatile",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.3,
-            },
-            timeout=35,
-        )
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
-    except Exception as e:
-        return f"Groq Error: {e}"
+    urls = [
+        "https://api.groq.com/openai/v1/chat/completions",
+    ]
+    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+    last_err = None
+    for url in urls:
+        for model_name in models:
+            try:
+                r = requests.post(
+                    url,
+                    headers={
+                        "Authorization": f"Bearer {GROQ_API_KEY}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": model_name,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.3,
+                    },
+                    timeout=35,
+                )
+                if r.status_code == 404:
+                    last_err = f"404 for model {model_name} at {url}"
+                    continue
+                r.raise_for_status()
+                return r.json()["choices"][0]["message"]["content"]
+            except Exception as e:
+                last_err = e
+    return f"Groq Error: {last_err}"
 
 
 def call_openrouter(prompt: str) -> str:
     if not OPENROUTER_API_KEY:
         return "OPENROUTER_API_KEY સેટ કરેલી નથી."
-    try:
-        r = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": "meta-llama/llama-3.3-70b-instruct:free",
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.3,
-            },
-            timeout=35,
-        )
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]["content"]
-    except Exception as e:
-        return f"OpenRouter Error: {e}"
+    models = [
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "mistralai/mistral-small-3.1-24b-instruct:free",
+        "openrouter/free",
+    ]
+    last_err = None
+    for model_name in models:
+        try:
+            r = requests.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                    "Content-Type": "application/json",
+                    "HTTP-Referer": "https://render.com",
+                    "X-Title": "Stock AI Research",
+                },
+                json={
+                    "model": model_name,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.3,
+                },
+                timeout=35,
+            )
+            if r.status_code in [404, 429]:
+                last_err = f"{r.status_code} for model {model_name}"
+                continue
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]["content"]
+        except Exception as e:
+            last_err = e
+    return f"OpenRouter Error: {last_err}"
 
 
 def call_mistral(prompt: str) -> str:
@@ -534,6 +558,11 @@ def call_mistral(prompt: str) -> str:
             },
             timeout=35,
         )
+        if r.status_code == 402:
+            return (
+                "Mistral 402 (Payment Required): તમારા Mistral API એકાઉન્ટમાં billing/credit "
+                "સક્રિય નથી. બાકીના AI અને Combined Summary નીચે ઉપલબ્ધ છે."
+            )
         r.raise_for_status()
         return r.json()["choices"][0]["message"]["content"]
     except Exception as e:
@@ -549,9 +578,9 @@ def build_combined_summary(
 ) -> str:
     summary_prompt = f"""
 તમારી પાસે {symbol} માટે 15 દિવસના ચાર અલગ-અલગ AI વિશ્લેષણો છે.
-કૃપા કરીને આ ચારેયનો **એક જ સંયુક્ત સારાંશ (Combined Summary)** સરળ ગુજરાતીમાં નીચેના મુદ્દાઓમાં આપો (જો કોઈ AI ની API key સેટ ન હોય કે Error હોય તો તેને અવગણીને બાકીના AI ના આધારે સારાંશ આપો):
+કૃપા કરીને આ ચારેયનો **એક જ સંયુક્ત સારાંશ (Combined Summary)** સરળ ગુજરાતીમાં નીચેના મુદ્દાઓમાં આપો (જો કોઈ AI માં Error કે 402/404 નોંધ હોય તો તેને અવગણીને સફળ AI ના આધારે સારાંશ આપો):
 1) **એકંદર મત (Consensus):** Positive / Neutral / Negative
-2) **મુખ્ય સમાન મુદ્દાઓ:** ચારેય AI શું કહે છે
+2) **મુખ્ય સમાન મુદ્દાઓ:** AI વિશ્લેષણ શું કહે છે
 3) **મુખ્ય જોખમ / ધ્યાનમાં રાખવા જેવી બાબતો**
 4) **15-દિવસીય સંયુક્ત સ્કોર (0 થી 10)**
 
@@ -602,26 +631,30 @@ def home():
   <style>
     body {
       font-family: Arial, sans-serif;
-      background: #ffffff;
+      background: #f0f4f8;
       color: #000000;
       font-size: 12px;
       margin: 0;
-      padding: 14px;
+      padding: 16px;
     }
     .card {
-      max-width: 860px;
+      max-width: 880px;
       margin: auto;
       background: #ffffff;
       color: #000000;
       font-size: 12px;
-      padding: 16px;
-      border: 1px solid #000000;
-      border-radius: 6px;
+      padding: 18px;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
     }
     h2 {
-      margin-top: 0;
-      font-size: 12px;
-      color: #000000;
+      margin: 0 0 14px 0;
+      padding: 10px 14px;
+      font-size: 13px;
+      color: #ffffff;
+      background: linear-gradient(90deg, #1d4ed8, #0284c7);
+      border-radius: 6px;
     }
     label {
       font-size: 12px;
@@ -630,14 +663,19 @@ def home():
     }
     textarea {
       width: 100%;
-      padding: 8px;
+      padding: 10px;
       margin: 8px 0 12px;
-      border-radius: 4px;
-      border: 1px solid #000000;
-      background: #ffffff;
+      border-radius: 6px;
+      border: 1px solid #94a3b8;
+      background: #f8fafc;
       color: #000000;
       font-size: 12px;
       box-sizing: border-box;
+    }
+    textarea:focus {
+      outline: none;
+      border-color: #2563eb;
+      background: #ffffff;
     }
     .row {
       display: flex;
@@ -647,47 +685,58 @@ def home():
     button {
       flex: 1;
       min-width: 180px;
-      padding: 10px;
-      border: 1px solid #000000;
-      border-radius: 4px;
-      background: #ffffff;
-      color: #000000;
+      padding: 10px 14px;
+      border: none;
+      border-radius: 6px;
       font-weight: bold;
       font-size: 12px;
       cursor: pointer;
+      color: #ffffff;
+      transition: opacity 0.2s;
     }
     button:hover {
-      background: #f0f0f0;
+      opacity: 0.9;
+    }
+    .row button:nth-child(1) {
+      background: #16a34a;
+    }
+    .row button:nth-child(2) {
+      background: #2563eb;
     }
     .box {
       margin-top: 12px;
       white-space: pre-wrap;
       line-height: 1.5;
-      background: #ffffff;
+      background: #f8fafc;
       color: #000000;
       font-size: 12px;
-      padding: 10px;
-      border: 1px solid #000000;
-      border-radius: 4px;
+      padding: 12px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
     }
     .ai-card {
       margin-top: 12px;
-      background: #ffffff;
       color: #000000;
       font-size: 12px;
-      border: 1px solid #000000;
-      padding: 10px;
-      border-radius: 4px;
+      border: 1px solid #cbd5e1;
+      padding: 12px;
+      border-radius: 6px;
       white-space: pre-wrap;
-      line-height: 1.5;
+      line-height: 1.55;
+      background: #ffffff;
     }
+    #detailBox .ai-card:nth-of-type(2) { background: #eff6ff; border-left: 5px solid #2563eb; }
+    #detailBox .ai-card:nth-of-type(3) { background: #f5f3ff; border-left: 5px solid #7c3aed; }
+    #detailBox .ai-card:nth-of-type(4) { background: #f0fdfa; border-left: 5px solid #0d9488; }
+    #detailBox .ai-card:nth-of-type(5) { background: #fff7ed; border-left: 5px solid #ea580c; }
+    #detailBox .ai-card:nth-of-type(6) { background: #f0fdf4; border-left: 5px solid #16a34a; border-color: #86efac; }
     .ai-title {
       font-weight: bold;
       color: #000000;
       font-size: 12px;
-      border-bottom: 1px solid #000000;
-      padding-bottom: 4px;
-      margin-bottom: 6px;
+      border-bottom: 1px solid #cbd5e1;
+      padding-bottom: 5px;
+      margin-bottom: 8px;
     }
     table {
       width: 100%;
@@ -696,15 +745,32 @@ def home():
       color: #000000;
       background: #ffffff;
     }
-    th, td {
-      padding: 6px;
+    th {
+      background: #e2e8f0;
+      color: #000000;
+      padding: 8px 6px;
       text-align: left;
-      border-top: 1px solid #000000;
+      font-size: 12px;
+    }
+    td {
+      padding: 7px 6px;
+      text-align: left;
+      border-top: 1px solid #e2e8f0;
       color: #000000;
       font-size: 12px;
     }
+    tr:hover td {
+      background: #f1f5f9;
+    }
+    td button {
+      background: #0284c7 !important;
+      color: #ffffff !important;
+      padding: 4px 10px !important;
+      min-width: auto !important;
+      border-radius: 4px !important;
+    }
     .click-sym {
-      color: #000000;
+      color: #1d4ed8;
       font-weight: bold;
       cursor: pointer;
       text-decoration: underline;

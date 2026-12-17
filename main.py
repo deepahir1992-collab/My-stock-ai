@@ -1,6 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import math
 import os
-import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 
@@ -13,7 +13,7 @@ import pandas as pd
 import requests
 import yfinance as yf
 
-app = FastAPI(title="Stock AI Research API (Multi-Horizon + Fundamentals - 4 AI)")
+app = FastAPI(title="Stock AI Research API (Fast Parallel Multi-Horizon - 4 AI)")
 
 # --- API Keys (Render Environment Variables માંથી લેવાશે) ---
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -35,6 +35,36 @@ def pct_change_safe(series: pd.Series, lookback: int) -> float:
     return round(((curr - prev) / prev) * 100, 2)
 
 
+def fetch_single_macro(key: str, sym: str) -> tuple[str, dict]:
+    try:
+        hist = yf.Ticker(sym).history(period="1y", interval="1d")
+        if hist is not None and not hist.empty and "Close" in hist:
+            close = hist["Close"].dropna()
+            if not close.empty:
+                return key, {
+                    "symbol": sym,
+                    "last": round(float(close.iloc[-1]), 2),
+                    "chg_5d_pct": pct_change_safe(close, 5),
+                    "chg_15d_pct": pct_change_safe(close, 11),
+                    "chg_1m_pct": pct_change_safe(close, 21),
+                    "chg_3m_pct": pct_change_safe(close, 63),
+                    "chg_6m_pct": pct_change_safe(close, 126),
+                    "chg_12m_pct": pct_change_safe(close, 250),
+                }
+    except Exception:
+        pass
+    return key, {
+        "symbol": sym,
+        "last": None,
+        "chg_5d_pct": 0.0,
+        "chg_15d_pct": 0.0,
+        "chg_1m_pct": 0.0,
+        "chg_3m_pct": 0.0,
+        "chg_6m_pct": 0.0,
+        "chg_12m_pct": 0.0,
+    }
+
+
 def fetch_macro_indicators() -> dict:
     macro_symbols = {
         "crude_oil_wti": "CL=F",
@@ -45,35 +75,28 @@ def fetch_macro_indicators() -> dict:
         "india_vix": "^INDIAVIX",
     }
     result = {}
-    for key, sym in macro_symbols.items():
-        try:
-            hist = yf.Ticker(sym).history(period="1y", interval="1d")
-            if hist is not None and not hist.empty and "Close" in hist:
-                close = hist["Close"].dropna()
-                if not close.empty:
-                    result[key] = {
-                        "symbol": sym,
-                        "last": round(float(close.iloc[-1]), 2),
-                        "chg_5d_pct": pct_change_safe(close, 5),
-                        "chg_15d_pct": pct_change_safe(close, 11),
-                        "chg_1m_pct": pct_change_safe(close, 21),
-                        "chg_3m_pct": pct_change_safe(close, 63),
-                        "chg_6m_pct": pct_change_safe(close, 126),
-                        "chg_12m_pct": pct_change_safe(close, 250),
-                    }
-                    continue
-        except Exception:
-            pass
-        result[key] = {
-            "symbol": sym,
-            "last": None,
-            "chg_5d_pct": 0.0,
-            "chg_15d_pct": 0.0,
-            "chg_1m_pct": 0.0,
-            "chg_3m_pct": 0.0,
-            "chg_6m_pct": 0.0,
-            "chg_12m_pct": 0.0,
-        }
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(fetch_single_macro, k, s) for k, s in macro_symbols.items()
+        ]
+        for fut in as_completed(futures, timeout=12):
+            try:
+                k, val = fut.result(timeout=8)
+                result[k] = val
+            except Exception:
+                pass
+    for k, s in macro_symbols.items():
+        if k not in result:
+            result[k] = {
+                "symbol": s,
+                "last": None,
+                "chg_5d_pct": 0.0,
+                "chg_15d_pct": 0.0,
+                "chg_1m_pct": 0.0,
+                "chg_3m_pct": 0.0,
+                "chg_6m_pct": 0.0,
+                "chg_12m_pct": 0.0,
+            }
     return result
 
 
@@ -195,7 +218,7 @@ def fetch_multi_source_news(
         rss_url = (
             f"https://news.google.com/rss/search?q={query}&hl=en-IN&gl=IN&ceid=IN:IN"
         )
-        resp = requests.get(rss_url, headers=headers, timeout=7)
+        resp = requests.get(rss_url, headers=headers, timeout=4)
         if resp.status_code == 200:
             root = ET.fromstring(resp.content)
             for item in root.findall("./channel/item")[:5]:
@@ -216,7 +239,7 @@ def fetch_multi_source_news(
 
     if include_company_site and website and website.startswith("http"):
         try:
-            resp = requests.get(website, headers=headers, timeout=6)
+            resp = requests.get(website, headers=headers, timeout=3)
             if resp.status_code == 200:
                 soup = BeautifulSoup(resp.text, "html.parser")
                 count = 0
@@ -254,33 +277,7 @@ def fetch_multi_source_news(
         except Exception:
             pass
 
-    try:
-        raw_news = yf.Ticker(symbol).news or []
-        for n in raw_news[:3]:
-            content = n.get("content") if isinstance(n, dict) else None
-            if isinstance(content, dict):
-                title = (content.get("title") or "").strip()
-                pub = (content.get("provider") or {}).get(
-                    "displayName"
-                ) or "Yahoo Finance"
-            else:
-                title = (
-                    (n.get("title") or "").strip() if isinstance(n, dict) else ""
-                )
-                pub = (
-                    (n.get("publisher") or "Yahoo Finance")
-                    if isinstance(n, dict)
-                    else "Yahoo Finance"
-                )
-            if title and title not in seen_titles:
-                seen_titles.add(title)
-                items.append(
-                    {"title": title, "publisher": pub, "source": "yfinance"}
-                )
-    except Exception:
-        pass
-
-    return items[:8]
+    return items[:6]
 
 
 def compute_multi_horizon_projections(
@@ -372,7 +369,6 @@ def get_stock_analysis_data(
     company_name = symbol
     website = ""
     info = {}
-    # માત્ર Detail રિપોર્ટ (include_macro=True) વખતે જ ticker.info કોલ કરો
     if include_macro:
         try:
             info = ticker.info or {}
@@ -414,10 +410,29 @@ def get_stock_analysis_data(
 
     candle_info = analyze_candles(df)
     fundamentals = extract_company_fundamentals(info)
-    news_items = fetch_multi_source_news(
-        symbol, company_name, website, include_company_site=include_company_site
-    )
-    macro = fetch_macro_indicators() if include_macro else {}
+
+    if include_macro:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_news = pool.submit(
+                fetch_multi_source_news,
+                symbol,
+                company_name,
+                website,
+                include_company_site,
+            )
+            f_macro = pool.submit(fetch_macro_indicators)
+            try:
+                news_items = f_news.result(timeout=8)
+            except Exception:
+                news_items = []
+            try:
+                macro = f_macro.result(timeout=12)
+            except Exception:
+                macro = {}
+    else:
+        news_items = []
+        macro = {}
+
     projections = compute_multi_horizon_projections(df, last_price, rsi, macd_bullish)
 
     score = 5.0
@@ -514,14 +529,14 @@ def build_prompt_multi_horizon(data: dict) -> str:
     )
 
     return f"""
-તમે એક શેરબજાર અને કંપની ફંડામેન્ટલ વિશ્લેષક છો. નાણાકીય સલાહ (buy/sell call) આપ્યા વગર **15 દિવસ, 1 મહિનો, 3 મહિના, 6 મહિના અને 12 મહિના** માટે નીચેના મુદ્દાઓમાં સ્પષ્ટ ગુજરાતી વિશ્લેષણ આપો:
-1) **કંપનીની સ્થિતિ અને દેવાદાર (Debt & Position Analysis):** કંપની પર કેટલું દેવું છે (Debt-to-Equity), કેશ/લિક્વિડિટી (Current Ratio), નફાકારકતા (ROE, Profit Margin, P/E) અને એકંદર બિઝનેસ પોઝિશન કેવી છે.
-2) **તાજા સમાચાર અને મેક્રો અસર:** સમાચાર, Nifty 50, VIX, USD/INR, Crude Oil, DXY, S&P 500 ની અસર.
-3) **ટેકનિકલ અને કેન્ડલ સ્થિતિ:** 5D/15D/1M/3M/6M/12M વળતર, 20-DMA/50-DMA, RSI, MACD, કેન્ડલ અને Volume.
-4) **સમયગાળા મુજબ અંદાજ (15 દિવસ, 1 મહિનો, 3 મહિના, 6 મહિના, 12 મહિના):** દરેક સમયગાળા માટે રેન્જ, Target અને Stop-Loss.
-5) **સ્કોર (0 થી 10):** ટૂંકા અને લાંબા ગાળા માટે સ્કોર અને ટૂંકું કારણ (પ્રારંભિક સ્કોર {data['preliminary_score_out_of_10']}/10).
+તમે એક શેરબજાર અને કંપની ફંડામેન્ટલ વિશ્લેષક છો. નાણાકીય સલાહ (buy/sell call) આપ્યા વગર **15 દિવસ, 1 મહિનો, 3 મહિના, 6 મહિના અને 12 મહિના** માટે ટૂંકું અને સ્પષ્ટ ગુજરાતી વિશ્લેષણ આપો:
+1) **કંપનીની સ્થિતિ અને દેવાદાર:** Debt-to-Equity, Current Ratio, ROE, Profit Margin, P/E અને બિઝનેસ પોઝિશન.
+2) **સમાચાર અને મેક્રો અસર:** સમાચાર, Nifty 50, VIX, USD/INR, Crude Oil, DXY, S&P 500.
+3) **ટેકનિકલ અને કેન્ડલ:** Returns (5D–12M), 20-DMA/50-DMA, RSI, MACD, Candle, Volume.
+4) **સમયગાળા મુજબ અંદાજ (15D, 1M, 3M, 6M, 12M):** Range, Target, Stop-Loss.
+5) **સ્કોર (0–10) અને ટૂંકું કારણ** (પ્રારંભિક સ્કોર {data['preliminary_score_out_of_10']}/10).
 
-કંપની ડેટા ({data['company_name']} / {data['symbol']} | Sector: {data['sector']}):
+ડેટા ({data['company_name']} / {data['symbol']} | Sector: {data['sector']}):
 - ભાવ: ₹{data['price']} | 52W High/Low: ₹{data['high_52w']} / ₹{data['low_52w']}
 - Returns: 5D {data['return_5d_pct']}% | 15D {data['return_15d_pct']}% | 1M {data['return_1m_pct']}% | 3M {data['return_3m_pct']}% | 6M {data['return_6m_pct']}% | 12M {data['return_12m_pct']}%
 - Technical: 20-DMA ₹{data['dma_20']} | 50-DMA ₹{data['dma_50']} | RSI {data['rsi']} | MACD Bullish {data['macd_bullish']} | Candle: {c['last_candle']}, {c['pattern_hint']} | Vol: {c['volume_vs_20d_avg']}x
@@ -537,41 +552,24 @@ def build_prompt_multi_horizon(data: dict) -> str:
 def call_gemini(prompt: str) -> str:
     if not gemini_client:
         return "GEMINI_API_KEY સેટ કરેલી નથી."
-    candidate_models = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-3.5-flash-lite",
-    ]
+    candidate_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
     last_err = None
     for model_name in candidate_models:
-        for attempt in range(2):
-            try:
-                res = gemini_client.models.generate_content(
-                    model=model_name, contents=prompt
-                )
-                if getattr(res, "text", None):
-                    return res.text
-            except Exception as e:
-                last_err = e
-                err_str = str(e)
-                if any(
-                    code in err_str
-                    for code in ["503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"]
-                ):
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                break
+        try:
+            res = gemini_client.models.generate_content(
+                model=model_name, contents=prompt
+            )
+            if getattr(res, "text", None):
+                return res.text
+        except Exception as e:
+            last_err = e
     return f"Gemini Error: {last_err}"
 
 
 def call_groq(prompt: str) -> str:
     if not GROQ_API_KEY:
         return "GROQ_API_KEY સેટ કરેલી નથી."
-    models = [
-        "llama-3.3-70b-versatile",
-        "qwen/qwen3-32b",
-        "gemma2-9b-it",
-    ]
+    models = ["llama-3.3-70b-versatile", "qwen/qwen3-32b"]
     last_err = None
     for model_name in models:
         try:
@@ -586,7 +584,7 @@ def call_groq(prompt: str) -> str:
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.3,
                 },
-                timeout=35,
+                timeout=16,
             )
             if r.status_code in [400, 404, 429]:
                 last_err = f"{r.status_code} for model {model_name}"
@@ -603,7 +601,6 @@ def call_openrouter(prompt: str) -> str:
         return "OPENROUTER_API_KEY સેટ કરેલી નથી."
     models = [
         "meta-llama/llama-3.3-70b-instruct:free",
-        "mistralai/mistral-small-3.1-24b-instruct:free",
         "openrouter/free",
     ]
     last_err = None
@@ -622,7 +619,7 @@ def call_openrouter(prompt: str) -> str:
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.3,
                 },
-                timeout=35,
+                timeout=16,
             )
             if r.status_code in [404, 429]:
                 last_err = f"{r.status_code} for model {model_name}"
@@ -649,7 +646,7 @@ def call_mistral(prompt: str) -> str:
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.3,
             },
-            timeout=35,
+            timeout=16,
         )
         if r.status_code == 402:
             return (
@@ -670,24 +667,16 @@ def build_combined_summary(
     mistral_txt: str,
 ) -> str:
     summary_prompt = f"""
-તમારી પાસે {symbol} માટે 15 દિવસ, 1M, 3M, 6M અને 12M ના AI વિશ્લેષણો છે.
-કૃપા કરીને આનો **એક જ સંયુક્ત સારાંશ (Combined Summary)** સરળ ગુજરાતીમાં નીચેના મુદ્દાઓમાં આપો (જો કોઈ AI માં Error કે 402/404 નોંધ હોય તો તેને અવગણીને સફળ AI ના આધારે સારાંશ આપો):
-1) **એકંદર મત (Consensus):** Positive / Neutral / Negative
-2) **કંપનીની દેવાદાર અને આર્થિક સ્થિતિનો સારાંશ**
-3) **15 દિવસથી 12 મહિના સુધીનો મુખ્ય ટ્રેન્ડ સારાંશ**
-4) **મુખ્ય જોખમ અને સંયુક્ત સ્કોર (0 થી 10)**
+{symbol} માટે 15D, 1M, 3M, 6M અને 12M ના AI વિશ્લેષણોનો **એક જ સંયુક્ત સારાંશ (Combined Summary)** સરળ ગુજરાતીમાં આપો (Error કે 402/404 નોંધ હોય તો તેને અવગણીને સફળ AI ના આધારે આપો):
+1) **એકંદર મત:** Positive / Neutral / Negative
+2) **કંપનીની દેવાદાર અને આર્થિક સ્થિતિ**
+3) **15D થી 12M નો મુખ્ય ટ્રેન્ડ**
+4) **મુખ્ય જોખમ અને સંયુક્ત સ્કોર (0–10)**
 
---- 1. Gemini View ---
-{gemini_txt}
-
---- 2. Groq View ---
-{groq_txt}
-
---- 3. OpenRouter View ---
-{openrouter_txt}
-
---- 4. Mistral View ---
-{mistral_txt}
+Gemini: {gemini_txt[:2200]}
+Groq: {groq_txt[:2200]}
+OpenRouter: {openrouter_txt[:2200]}
+Mistral: {mistral_txt[:1200]}
 """
     return call_gemini(summary_prompt)
 
@@ -696,18 +685,40 @@ def get_four_ai_analysis(data: dict) -> dict:
     if "error" in data:
         return {"error": data["error"]}
     prompt = build_prompt_multi_horizon(data)
-    gemini_txt = call_gemini(prompt)
-    groq_txt = call_groq(prompt)
-    openrouter_txt = call_openrouter(prompt)
-    mistral_txt = call_mistral(prompt)
+
+    results = {
+        "gemini": "Gemini Timeout",
+        "groq": "Groq Timeout",
+        "openrouter": "OpenRouter Timeout",
+        "mistral": "Mistral Timeout",
+    }
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = {
+            pool.submit(call_gemini, prompt): "gemini",
+            pool.submit(call_groq, prompt): "groq",
+            pool.submit(call_openrouter, prompt): "openrouter",
+            pool.submit(call_mistral, prompt): "mistral",
+        }
+        for fut in as_completed(futs, timeout=28):
+            key = futs[fut]
+            try:
+                results[key] = fut.result(timeout=22)
+            except Exception as e:
+                results[key] = f"{key.capitalize()} Error: {e}"
+
     combined_summary = build_combined_summary(
-        data["symbol"], gemini_txt, groq_txt, openrouter_txt, mistral_txt
+        data["symbol"],
+        results["gemini"],
+        results["groq"],
+        results["openrouter"],
+        results["mistral"],
     )
     return {
-        "gemini": gemini_txt,
-        "groq": groq_txt,
-        "openrouter": openrouter_txt,
-        "mistral": mistral_txt,
+        "gemini": results["gemini"],
+        "groq": results["groq"],
+        "openrouter": results["openrouter"],
+        "mistral": results["mistral"],
         "combined_summary": combined_summary,
     }
 
@@ -855,7 +866,7 @@ def home():
 </head>
 <body>
   <div class="card">
-    <h2>Stock AI Research (15D, 1M, 3M, 6M, 12M + Company Position - 4 AI)</h2>
+    <h2>Stock AI Research (15D, 1M, 3M, 6M, 12M + Company Position - Fast Parallel 4 AI)</h2>
     <label>100 સુધીના શેર સિમ્બોલ (નવી લાઈન અથવા કોમાથી અલગ કરો):</label>
     <textarea id="symList" rows="5">BANKBARODA.NS
 RELIANCE.NS
@@ -942,7 +953,7 @@ INFY.NS</textarea>
       const detailEl = document.getElementById("detailBox");
       statusEl.style.display = "block";
       detailEl.style.display = "block";
-      statusEl.textContent = `${sym} માટે 15D, 1M, 3M, 6M, 12M + કંપનીની સ્થિતિનું 4-AI વિશ્લેષણ તૈયાર થઈ રહ્યું છે...`;
+      statusEl.textContent = `${sym} માટે ઝડપી 4-AI વિશ્લેષણ (15D–12M + દેવા સ્થિતિ) તૈયાર થઈ રહ્યું છે...`;
       detailEl.innerHTML = "<div class='box'>કૃપા કરીને થોડી રાહ જુઓ...</div>";
 
       try {

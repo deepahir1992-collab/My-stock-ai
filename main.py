@@ -440,12 +440,10 @@ def find_best_stock(symbols=None) -> dict:
 
   summary = ""
   if client:
-    ranking_lines = "\n".join(
-        [
-            f"{r['rank']}. {r['symbol']} - Score: {r['score_out_of_10']}/10, ભાવ: ₹{r['price']}, 1M: {r['return_1m_pct']}%, 1M Range: +{r['up_1m_pct']}% / -{r['down_1m_pct']}%"
-            for r in ranking
-        ]
-    )
+    ranking_lines = "\n".join([
+        f"{r['rank']}. {r['symbol']} - Score: {r['score_out_of_10']}/10, ભાવ: ₹{r['price']}, 1M: {r['return_1m_pct']}%, 1M Range: +{r['up_1m_pct']}% / -{r['down_1m_pct']}%"
+        for r in ranking
+    ])
     h = best["projections"]["horizons"]
     prompt = f"""
         તમે એક શેર બજાર ડેટા વિશ્લેષક છો. નાણાકીય સલાહ આપ્યા વગર, તપાસાયેલા શેરોમાંથી સૌથી વધુ સ્કોર ધરાવતા Best Stock ({best['symbol']}) વિશે સાદા, ચોખ્ખા ગુજરાતીમાં સમજાવો (Markdown # કે ** ચિહ્નો ન વાપરો):
@@ -486,12 +484,10 @@ def get_gujarati_analysis(data: dict) -> str:
     return "GEMINI_API_KEY સેટ કરેલી નથી."
 
   news_text = (
-      "\n".join(
-          [
-              f"- [{n.get('publisher', '')}] {n.get('title', '')}"
-              for n in data.get("news", [])
-          ]
-      )
+      "\n".join([
+          f"- [{n.get('publisher', '')}] {n.get('title', '')}"
+          for n in data.get("news", [])
+      ])
       or "તાજા સીધા સમાચાર ઉપલબ્ધ નથી."
   )
 
@@ -538,137 +534,148 @@ def get_gujarati_analysis(data: dict) -> str:
     return f"Gemini વિશ્લેષણમાં એરર આવી: {e}"
 
 
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="gu">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Stock AI Research</title>
+  <style>
+    body { font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
+    .card { max-width: 760px; margin: auto; background: #1e293b; padding: 16px; border-radius: 12px; }
+    label { display: block; margin-top: 8px; font-size: 14px; color: #cbd5e1; }
+    input { width: 100%; padding: 12px; margin: 6px 0 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 15px; box-sizing: border-box; }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    button { flex: 1; min-width: 200px; padding: 12px; border: none; border-radius: 8px; font-weight: bold; font-size: 15px; cursor: pointer; }
+    .btn-green { background: #22c55e; color: #052e16; }
+    .btn-blue { background: #38bdf8; color: #082f49; }
+    .box { margin-top: 14px; white-space: pre-wrap; line-height: 1.55; background: #0f172a; padding: 12px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Stock AI Research</h2>
+    <label>Single Stock Symbol (એક શેરનું વિશ્લેષણ)</label>
+    <input id="sym" value="RELIANCE.NS" />
+
+    <label>Watchlist for Best Stock (કોમાથી અલગ કરેલા શેરો)</label>
+    <input id="watchlist" value="BANKBARODA.NS, RELIANCE.NS, TCS.NS, HDFCBANK.NS, ICICIBANK.NS, INFY.NS" />
+
+    <div class="btn-row">
+      <button id="btnSingle" type="button" class="btn-green">Analyze Single Stock</button>
+      <button id="btnBest" type="button" class="btn-blue">Find Best Stock</button>
+    </div>
+
+    <div id="status" class="box">તૈયાર છે. બટન દબાવો.</div>
+    <div id="out" class="box" style="display:none;"></div>
+  </div>
+
+  <script>
+    (function() {
+      const statusEl = document.getElementById("status");
+      const outEl = document.getElementById("out");
+      const btnSingle = document.getElementById("btnSingle");
+      const btnBest = document.getElementById("btnBest");
+
+      function setBusy(isBusy) {
+        btnSingle.disabled = isBusy;
+        btnBest.disabled = isBusy;
+      }
+
+      function nl() {
+        return String.fromCharCode(10);
+      }
+
+      btnSingle.addEventListener("click", async function() {
+        const sym = (document.getElementById("sym").value || "RELIANCE.NS").trim().toUpperCase();
+        setBusy(true);
+        outEl.style.display = "none";
+        statusEl.textContent = sym + " માટે વિશ્લેષણ ચાલી રહ્યું છે (થોડીવાર રાહ જુઓ)...";
+
+        try {
+          const resp = await fetch("/analyze?symbol=" + encodeURIComponent(sym));
+          const rawText = await resp.text();
+          if (!resp.ok) {
+            statusEl.textContent = "Server Error (" + resp.status + "): " + rawText.slice(0, 300);
+            return;
+          }
+          const data = JSON.parse(rawText);
+          const d = data.data || {};
+          if (d.error) {
+            statusEl.textContent = d.error;
+            return;
+          }
+          const r1m = (d.projections && d.projections.one_month_range) || {};
+          const h = (d.projections && d.projections.horizons) || {};
+          const h1 = h["1_month"] || {};
+          const h3 = h["3_months"] || {};
+          const h6 = h["6_months"] || {};
+
+          statusEl.textContent = "પૂર્ણ થયું: " + d.symbol + " (ભાવ: ₹" + d.price + ", Score: " + d.preliminary_score_out_of_10 + "/10)";
+          outEl.style.display = "block";
+          outEl.textContent = [
+            "1M રેન્જ: +" + r1m.up_pct + "% (₹" + r1m.up_price + ") થી -" + r1m.down_pct + "% (₹" + r1m.down_price + ")",
+            "1M Target / SL: ₹" + h1.target_price + " / ₹" + h1.stoploss_price,
+            "3M Target / SL: ₹" + h3.target_price + " / ₹" + h3.stoploss_price,
+            "6M Target / SL: ₹" + h6.target_price + " / ₹" + h6.stoploss_price,
+            "",
+            (data.gujarati_summary || "")
+          ].join(nl());
+        } catch (err) {
+          statusEl.textContent = "ભૂલ આવી: " + err;
+        } finally {
+          setBusy(false);
+        }
+      });
+
+      btnBest.addEventListener("click", async function() {
+        const wl = (document.getElementById("watchlist").value || "").trim();
+        setBusy(true);
+        outEl.style.display = "none";
+        statusEl.textContent = "Watchlist માંથી Best Stock શોધાઈ રહ્યો છે (થોડીવાર રાહ જુઓ)...";
+
+        try {
+          const url = wl ? ("/best-stock?symbols=" + encodeURIComponent(wl)) : "/best-stock";
+          const resp = await fetch(url);
+          const rawText = await resp.text();
+          if (!resp.ok) {
+            statusEl.textContent = "Server Error (" + resp.status + "): " + rawText.slice(0, 300);
+            return;
+          }
+          const payload = JSON.parse(rawText);
+          if (payload.error) {
+            statusEl.textContent = payload.error;
+            return;
+          }
+          const b = payload.best_stock || {};
+          const rankLines = (payload.ranking || []).map(function(r) {
+            return "#" + r.rank + " " + r.symbol + " — Score " + r.score_out_of_10 + "/10 | ₹" + r.price;
+          }).join(nl());
+
+          statusEl.textContent = "Best Stock: " + b.symbol + " (" + b.preliminary_score_out_of_10 + "/10)";
+          outEl.style.display = "block";
+          outEl.textContent = [
+            "રેન્કિંગ:",
+            rankLines,
+            "",
+            (payload.gujarati_summary || "")
+          ].join(nl());
+        } catch (err) {
+          statusEl.textContent = "ભૂલ આવી: " + err;
+        } finally {
+          setBusy(false);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>
+"""
+
+
 @app.get("/", response_class=HTMLResponse)
 def home():
-  return """
-    <!DOCTYPE html>
-    <html lang="gu">
-    <head>
-      <meta charset="UTF-8" />
-      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-      <title>Stock AI Research</title>
-      <style>
-        body { font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
-        .card { max-width: 740px; margin: auto; background: #1e293b; padding: 16px; border-radius: 12px; }
-        label { display: block; margin-top: 8px; font-size: 14px; color: #cbd5e1; }
-        input { width: 100%; padding: 12px; margin: 6px 0 12px; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 15px; box-sizing: border-box; }
-        .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
-        button { flex: 1; min-width: 200px; padding: 12px; border: none; border-radius: 8px; font-weight: bold; font-size: 15px; cursor: pointer; }
-        .btn-green { background: #22c55e; color: #052e16; }
-        .btn-blue { background: #38bdf8; color: #082f49; }
-        .box { margin-top: 14px; white-space: pre-wrap; line-height: 1.55; background: #0f172a; padding: 12px; border-radius: 8px; }
-      </style>
-    </head>
-    <body>
-      <div class="card">
-        <h2>Stock AI Research</h2>
-        <label>Single Stock Symbol (એક શેરનું વિશ્લેષણ)</label>
-        <input id="sym" value="RELIANCE.NS" />
-
-        <label>Watchlist for Best Stock (કોમાથી અલગ કરેલા શેરો)</label>
-        <input id="watchlist" value="BANKBARODA.NS, RELIANCE.NS, TCS.NS, HDFCBANK.NS, ICICIBANK.NS, INFY.NS" />
-
-        <div class="btn-row">
-          <button id="btnSingle" type="button" class="btn-green">Analyze Single Stock</button>
-          <button id="btnBest" type="button" class="btn-blue">Find Best Stock</button>
-        </div>
-
-        <div id="status" class="box">તૈયાર છે. બટન દબાવો.</div>
-        <div id="out" class="box" style="display:none;"></div>
-      </div>
-
-      <script>
-        const statusEl = document.getElementById("status");
-        const outEl = document.getElementById("out");
-        const btnSingle = document.getElementById("btnSingle");
-        const btnBest = document.getElementById("btnBest");
-
-        window.addEventListener("error", function(ev) {
-          statusEl.textContent = "JS Error: " + ev.message;
-        });
-
-        function setBusy(isBusy) {
-          btnSingle.disabled = isBusy;
-          btnBest.disabled = isBusy;
-        }
-
-        btnSingle.addEventListener("click", async function() {
-          const sym = (document.getElementById("sym").value || "RELIANCE.NS").trim().toUpperCase();
-          setBusy(true);
-          outEl.style.display = "none";
-          statusEl.textContent = sym + " માટે વિશ્લેષણ ચાલી રહ્યું છે (થોડીવાર રાહ જુઓ)...";
-
-          try {
-            const resp = await fetch("/analyze?symbol=" + encodeURIComponent(sym));
-            const rawText = await resp.text();
-            if (!resp.ok) {
-              statusEl.textContent = "Server Error (" + resp.status + "): " + rawText.slice(0, 300);
-              return;
-            }
-            const data = JSON.parse(rawText);
-            const d = data.data || {};
-            if (d.error) {
-              statusEl.textContent = d.error;
-              return;
-            }
-            const r1m = (d.projections && d.projections.one_month_range) || {};
-            const h = (d.projections && d.projections.horizons) || {};
-            const h1 = h["1_month"] || {};
-            const h3 = h["3_months"] || {};
-            const h6 = h["6_months"] || {};
-
-            statusEl.textContent = "પૂર્ણ થયું: " + d.symbol + " (ભાવ: ₹" + d.price + ", Score: " + d.preliminary_score_out_of_10 + "/10)";
-            outEl.style.display = "block";
-            outEl.textContent =
-              "1M રેન્જ: +" + r1m.up_pct + "% (₹" + r1m.up_price + ") થી -" + r1m.down_pct + "% (₹" + r1m.down_price + ")\n" +
-              "1M Target / SL: ₹" + h1.target_price + " / ₹" + h1.stoploss_price + "\n" +
-              "3M Target / SL: ₹" + h3.target_price + " / ₹" + h3.stoploss_price + "\n" +
-              "6M Target / SL: ₹" + h6.target_price + " / ₹" + h6.stoploss_price + "\n\n" +
-              (data.gujarati_summary || "");
-          } catch (err) {
-            statusEl.textContent = "ભૂલ આવી: " + err;
-          } finally {
-            setBusy(false);
-          }
-        });
-
-        btnBest.addEventListener("click", async function() {
-          const wl = (document.getElementById("watchlist").value || "").trim();
-          setBusy(true);
-          outEl.style.display = "none";
-          statusEl.textContent = "Watchlist માંથી Best Stock શોધાઈ રહ્યો છે (થોડીવાર રાહ જુઓ)...";
-
-          try {
-            const url = wl ? ("/best-stock?symbols=" + encodeURIComponent(wl)) : "/best-stock";
-            const resp = await fetch(url);
-            const rawText = await resp.text();
-            if (!resp.ok) {
-              statusEl.textContent = "Server Error (" + resp.status + "): " + rawText.slice(0, 300);
-              return;
-            }
-            const payload = JSON.parse(rawText);
-            if (payload.error) {
-              statusEl.textContent = payload.error;
-              return;
-            }
-            const b = payload.best_stock || {};
-            const rankLines = (payload.ranking || []).map(function(r) {
-              return "#" + r.rank + " " + r.symbol + " — Score " + r.score_out_of_10 + "/10 | ₹" + r.price;
-            }).join("\n");
-
-            statusEl.textContent = "Best Stock: " + b.symbol + " (" + b.preliminary_score_out_of_10 + "/10)";
-            outEl.style.display = "block";
-            outEl.textContent = "રેન્કિંગ:\n" + rankLines + "\n\n" + (payload.gujarati_summary || "");
-          } catch (err) {
-            statusEl.textContent = "ભૂલ આવી: " + err;
-          } finally {
-            setBusy(false);
-          }
-        });
-      </script>
-    </body>
-    </html>
-    """
+  return HTML_PAGE
 
 
 @app.get("/analyze")

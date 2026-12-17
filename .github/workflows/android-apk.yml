@@ -19,7 +19,7 @@ jobs:
         run: pip install flet
 
       - name: Build APK from flet_app directory
-        run: flet build apk flet_app --org com.stockai.research --project StockAIResearch
+        run: flet build apk flet_app --yes --org com.stockai.research --project StockAIResearch
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
